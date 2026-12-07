@@ -7,8 +7,10 @@ $urls = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'output.txt') |
 Write-Host "Trovati $($urls.Count) URL. Partenza (max 4 in parallelo)..."
 $procs = @()
 foreach ($url in $urls) {
+    # NB: -C (continue-at/resume) non va con -J (nome dall'header):
+    # curl li rifiuta insieme, quindi niente resume automatico.
     $p = Start-Process -FilePath 'curl.exe' `
-        -ArgumentList @('-L', '-J', '-O', '-C', '-', '--retry', '3', $url) `
+        -ArgumentList @('-L', '-J', '-O', '--retry', '3', $url) `
         -PassThru -NoNewWindow
     $procs += $p
     if ($procs.Count -ge 4) { $procs | Wait-Process; $procs = @() }

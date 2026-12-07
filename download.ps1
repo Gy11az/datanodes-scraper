@@ -36,19 +36,21 @@ $total = $urls.Count
 Write-Host "Inizio: $total file, destinazione $destDir"
 Write-Host ''
 
-# Download in sequenza nella stessa finestra: una barra pulita per file.
-# (Il parallelo a 4 finestre nascoste si vedeva male e curl si rifiutava
-#  di mischiare resume + nome dall'header.)
+$par = 2  # Download paralleli: 2 connessioni ~ pieni 500 Mbit
+$procs = @()
 for ($i = 0; $i -lt $total; $i++) {
     $url = $urls[$i]
-    $done = $i + 1
-    Write-Host "=== File $done di $total ==="
     # NB: -C (resume) non va con -J (nome dall'header): curl li rifiuta insieme.
-    & curl.exe -L -J -O --retry 3 $url
-    Write-Host ''
-    Write-Progress -Activity "Download DataNodes ($done/$total)" `
-        -Status "Salvato in $destDir" `
-        -PercentComplete ([int]($done / $total * 100))
+    # Ogni download apre la sua finestra con la sua barra (senza -NoNewWindow).
+    $p = Start-Process -FilePath 'curl.exe' `
+        -ArgumentList @('-L', '-J', '-O', '--retry', '3', $url) `
+        -PassThru
+    $procs += $p
+    Write-Host "Avviato file $($i + 1)/$total (finestre aperte: $($procs.Count))"
+    if ($procs.Count -ge $par) {
+        $procs | Wait-Process
+        $procs = @()
+    }
 }
-Write-Progress -Activity 'Download DataNodes' -Completed
+if ($procs.Count) { $procs | Wait-Process }
 Write-Host "Fatto ($total file). Controlla i .rar in $destDir"

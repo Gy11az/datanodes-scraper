@@ -34,9 +34,42 @@ $urls = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'output.txt') |
         Where-Object { $_ -match '^https://' })
 $total = $urls.Count
 Write-Host "Inizio: $total file, destinazione $destDir"
+
+# --- Test di velocità su una connessione sola (primi 100 MB del primo file) ---
+# Se una connessione riempie la linea (~500 Mbit) il collo sei tu: 1 alla volta.
+# Altrimenti e' il provider ad avere un limite per connessione: si parallelizza.
+$lineMbps = 500   # la tua linea in Mbit/s (aggiorna se cambia)
+$testBytes = 104857600  # 100 MB di test
+$testFile = Join-Path $destDir '_speedtest.tmp'
+$par = 2
+if ($total -gt 0) {
+    Write-Host 'Misuro la velocita singola (100 MB)...'
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & curl.exe -s -L -o $testFile -r "0-$($testBytes - 1)" $urls[0]
+    $sw.Stop()
+    $sec = $sw.Elapsed.TotalSeconds
+    $actual = 0
+    if (Test-Path -LiteralPath $testFile) {
+        $actual = (Get-Item -LiteralPath $testFile).Length
+        Remove-Item -LiteralPath $testFile -Force -ErrorAction SilentlyContinue
+    }
+    if ($sec -gt 0 -and $actual -gt 0) {
+        $mbps = [int]($actual * 8 / $sec / 1000000)
+        Write-Host "Risultato: $mbps Mbit/s su una connessione (linea dichiarata $lineMbps)"
+        if ($mbps -ge ([int]($lineMbps * 0.7))) {
+            $par = 1
+            Write-Host 'Sei tu il collo (una connessione basta): 1 file alla volta.'
+        } else {
+            $par = 3
+            Write-Host 'Limite del provider per connessione: 3 file in parallelo.'
+        }
+    } else {
+        Write-Host 'Test non riuscito, uso 2 in parallelo.'
+    }
+}
+Write-Host "Download paralleli: $par"
 Write-Host ''
 
-$par = 2  # Download paralleli: 2 connessioni ~ pieni 500 Mbit
 $procs = @()
 for ($i = 0; $i -lt $total; $i++) {
     $url = $urls[$i]

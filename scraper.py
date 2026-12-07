@@ -224,7 +224,10 @@ async def main():
                 worker_task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+    # newline="\n": on Windows open() in text mode would turn "\n" into
+    # "\r\n", polluting every URL with a trailing \r that breaks the
+    # dlproxy signature when pasted into IDM (403).
+    with open(OUTPUT_FILE, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(extracted))
 
     elapsed_total = time.time() - ui.start_time

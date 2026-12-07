@@ -2,6 +2,12 @@
 # Metti questo + output.txt (pulito) nella stessa cartella (es. Downloads), poi:
 #   powershell -ExecutionPolicy Bypass -File .\download.ps1
 $ErrorActionPreference = 'Continue'
+# Dove salvare i .rar (cambia qui il percorso, es. E:\Downloads)
+$destDir = 'E:\Downloads'
+if (-not (Test-Path -LiteralPath $destDir)) {
+    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+}
+Set-Location -LiteralPath $destDir
 $urls = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'output.txt') |
         Where-Object { $_ -match '^https://' }
 Write-Host "Trovati $($urls.Count) URL. Partenza (max 4 in parallelo)..."

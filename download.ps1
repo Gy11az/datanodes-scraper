@@ -2,8 +2,22 @@
 # Metti questo + output.txt (pulito) nella stessa cartella (es. Downloads), poi:
 #   powershell -ExecutionPolicy Bypass -File .\download.ps1
 $ErrorActionPreference = 'Continue'
-# Dove salvare i .rar (cambia qui il percorso, es. E:\Downloads)
-$destDir = 'E:\Downloads'
+# Finestrella di scelta cartella (E:\Downloads pre-selezionata)
+try {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Scegli la cartella dove salvare i .rar'
+    $dialog.SelectedPath = 'E:\Downloads'
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $dialog.SelectedPath) {
+        $destDir = $dialog.SelectedPath
+    } else {
+        Write-Host 'Nessuna cartella scelta, uso E:\Downloads'
+        $destDir = 'E:\Downloads'
+    }
+} catch {
+    Write-Host 'Finestrella non disponibile, uso E:\Downloads'
+    $destDir = 'E:\Downloads'
+}
 if (-not (Test-Path -LiteralPath $destDir)) {
     New-Item -ItemType Directory -Path $destDir -Force | Out-Null
 }

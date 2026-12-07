@@ -1,43 +1,31 @@
 # Datanodes Link Extractor
 
-This Python script automates the process of navigating Datanodes.to links, clicking through the download buttons, and extracting the final direct download URLs. It uses [Playwright](https://playwright.dev/python/) for browser automation and `tqdm` for progress tracking.
-
----
+Converts datanodes.to share links into direct download URLs (paste them into IDM / JDownloader).
 
 ## Requirements
 
-- Python 3.7+
-- Google Chrome or Chrome Beta installed
-- [Playwright](https://playwright.dev/python/) (Included in requirements.txt)
-- [tqdm](https://tqdm.github.io/) (Included in requirements.txt)
+- Python 3.9+
+- Google Chrome installed (Windows, macOS o Linux) — lo script gira **in modalità visibile** perché il Cloudflare Turnstile rileva i browser headless
+- `patchright` + `rich` (in `requirements.txt`), nessun browser scaricato: usa il tuo Chrome
 
 ## Usage
 
-1. Put all your links inside a file named `links.txt`, one per line.
-2. Run the script:
+1. Metti i link in `links.txt` (uno per riga).
+2. Esegui:
+   - macOS/Linux: `./run.sh`
+   - Windows: `run.bat`
+3. A fine run `output.txt` contiene gli URL diretti (un file scaricabile = 200/206, con `accept-ranges` per IDM).
 
-   ```bash
-   run.bat
-   ```
-3. This script will automatically:
-   - Create a `.venv` folder
-   - Install dependencies from `requirements.txt`
-   - Run the webscraper
-4. Open `output.txt` and copy the links to idm or jdownloader
+## Come funziona (2026)
 
-## Notes
+Il sito non usa più "File Ready / Start Download". Il flusso attuale è:
 
-- **Browser Detection**:  
-  The script uses the first Chrome installation it finds in these default Windows paths:
-  - C:/Program Files/Google/Chrome Beta/Application/chrome.exe
-  - C:/Program Files/Google/Chrome/Application/chrome.exe
-  - C:/Program Files (x86)/Google/Chrome Beta/Application/chrome.exe
-  - C:/Program Files (x86)/Google/Chrome/Application/chrome.exe
-    
-If you're using a different browser or Chrome is installed elsewhere, edit the `CHROME_PATHS` list in the script.
+`link -> Continue (#method_free) -> Turnstile (auto o click sulla checkbox "non sono un robot") -> Free download -> redirect al dlproxy diretto`
 
-- Browser issues:
-  - Due to limited testing environments, I could not see all possible errors and how to fix them.
-    Most errors such as `bad gateway: 502` can be fixed by retrying the link
-  - After running the whole script, the terminal will show failed links in the output logs. Put them in `links.txt` and retry the script.
-  - This is just a side project to learn webscraping so the code may have many flaws and it might not be as fast. Feel free to clone and modify it to make it better. I would love to see how others approach this
+I worker usano profili Chrome separati, bloccano le finestre pubblicitarie (`window.open` zittito) e registrano il redirect verso il dlproxy come URL diretto. `NUM_WORKERS = 4` in `scraper.py`: abbassa a 2–3 se il PC soffre 4 finestre Chrome.
+
+## Note
+
+- Se Turnstile chiede il click, lo script lo fa da solo (vedi log `TICK:`).
+- Gli URL diretti sono firmati e scadono: estraili poco prima di scaricare.
+- Retry automatico di quelli falliti in seconda passata.

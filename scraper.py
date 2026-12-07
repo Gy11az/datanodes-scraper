@@ -1,9 +1,11 @@
 import asyncio
 import os
+import shutil
+import tempfile
 import time
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse
 from datetime import datetime
-from playwright.async_api import async_playwright
+from patchright.async_api import async_playwright
 
 # Rich library components for terminal UI
 from rich.console import Console
@@ -13,24 +15,11 @@ from rich.progress import Progress, BarColumn, TextColumn, TimeElapsedColumn
 INPUT_FILE = "links.txt"
 OUTPUT_FILE = "output.txt"
 
-CHROME_PATHS = [
-    "C:/Program Files/Google/Chrome/Application/chrome.exe",
-    "C:/Program Files/Google/Chrome Beta/Application/chrome.exe",
-    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-    "C:/Program Files (x86)/Google/Chrome Beta/Application/chrome.exe"
-]
+NUM_WORKERS = 4
+HEADLESS = False
 
-AD_BLOCK_FILTERS = [
-    "ads.", "doubleclick.net", "googlesyndication", "adservice",
-    "popads", "track", "analytics", "facebook.com/tr", "gtag/js"
-]
-
-# Check if Chrome is installed in the default locations
-BROWSER_PATH = None
-for path in CHROME_PATHS:
-    if os.path.exists(path):    
-        BROWSER_PATH = path
-        break
+# Stub window.open: ads die there, the real download never uses it.
+INIT_SCRIPT = "window.open = (u) => { try { window.dnOpen(String(u)); } catch(e) {} return null; };"
 
 #--------------[UI & State Manager]--------------
 class ScraperUI:
@@ -40,8 +29,7 @@ class ScraperUI:
         self.successful = 0
         self.failed = 0
         self.start_time = time.time()
-        
-        # Simple progress bar at the bottom
+
         self.progress = Progress(
             TextColumn("[bold blue]{task.description}"),
             BarColumn(bar_width=40),
@@ -68,134 +56,127 @@ class ScraperUI:
                 self.failed += 1
             reason = f" - {error_msg}" if error_msg else ""
             self.log(f"FAILED: {filename}{reason}", "bold red")
-        
-        # Keep progress updated
+
         self.progress.update(self.task_id, completed=self.successful + self.failed)
 
 #--------------[Scraping Logic]--------------
-async def process_link(context, link, page, worker_id, ui: ScraperUI, is_retry=False):
-    w_start = time.time()
-    filename = os.path.basename(link) if "/" in link else link
-    
-    # 1. Setup Resource Interceptor & Adblocking
-    async def route_interceptor(route):
+async def get_token(page):
+    try:
+        return await page.locator("input[name='cf-turnstile-response']").first.input_value()
+    except Exception:
+        return ""
+
+async def solve_captcha(page, ui, filename):
+    """Wait for the Turnstile token; tick the checkbox when the widget demands it."""
+    cap = page.locator(".dn-captcha")
+    for i in range(24):
+        await page.wait_for_timeout(2500)
+        if await get_token(page):
+            return True
+        try:
+            if await cap.count() and await cap.first.is_visible():
+                box = await cap.first.bounding_box()
+                await page.mouse.click(box["x"] + 26, box["y"] + box["height"] * 0.5)
+                ui.log(f"TICK: {filename} (attempt {i + 1})", "yellow")
+        except Exception:
+            pass  # page may navigate mid-wait
+    return False
+
+async def arm_shield(context, hits):
+    """After the token: record and abort any navigation away from datanodes.to.
+    The real download goes through a dlproxy redirect; ads go through window.open."""
+    async def shield(route):
         req = route.request
-        url = req.url
-        if req.resource_type in ["image", "font", "media"] or any(ad in url for ad in AD_BLOCK_FILTERS):
+        if req.resource_type == "document" and "datanodes.to" not in urlparse(req.url).netloc:
+            if req.url not in hits:
+                hits.append(req.url)
             await route.abort()
         else:
             await route.continue_()
+    await context.route("**/*", shield)
 
-    await page.route("**/*", route_interceptor)
+async def process_link(context, link, ui, is_retry=False):
+    filename = os.path.basename(link) if "/" in link else link
+    ui.log(f"PROCESSING: {filename}", "cyan")
+    page = await context.new_page()
+    hits = []
+    try:
+        await page.goto(link, wait_until="commit", timeout=40000)
 
-    # 2. Block Popups & Inject Window Open Stub
-    page.on("popup", lambda popup: asyncio.create_task(popup.close()))
-    await page.add_init_script("window.open = () => null;")
+        if await page.locator("text=File not found").count():
+            ui.complete_link(link, success=False, error_msg="File not found on server", is_retry=is_retry)
+            return f"# Failed to extract from {link}: File not found on server"
 
-    max_retries = 3
-    retry_count = 0
-    
-    while retry_count < max_retries:
+        # Step 1: 'Continue' on the file page
+        await page.click("#method_free", timeout=30000)
+
+        # Step 2: Turnstile (auto-solve or tick the box)
+        if not await solve_captcha(page, ui, filename):
+            raise Exception("Turnstile token not obtained")
+
+        # Step 3: shield + 'Free download' -> the site redirects to the direct URL
+        await arm_shield(context, hits)
+        free_btn = page.locator("button:has-text('Free download'), a:has-text('Free download')")
+        await free_btn.first.wait_for(state="visible", timeout=30000)
+        await free_btn.first.click()
+
+        # The page often dies right after the redirect: use asyncio.sleep,
+        # not page.wait_for_timeout, so a closed page doesn't lose the URL.
+        for _ in range(12):
+            await asyncio.sleep(2.5)
+            dl_hits = [u for u in hits if "/download/" in urlparse(u).path]
+            if dl_hits:
+                ui.complete_link(link, success=True, is_retry=is_retry)
+                return dl_hits[0]
+        raise Exception("Direct download URL not captured")
+    except Exception as e:
+        # The page often dies right after the capture: don't lose a URL
+        # already recorded by the shield.
+        dl_hits = [u for u in hits if "/download/" in urlparse(u).path]
+        if dl_hits:
+            ui.complete_link(link, success=True, is_retry=is_retry)
+            return dl_hits[0]
+        error_msg = (str(e).splitlines()[0] if str(e).splitlines() else "unknown error")[:120]
+        ui.complete_link(link, success=False, error_msg=error_msg, is_retry=is_retry)
+        return f"# Failed to extract from {link}: {error_msg}"
+    finally:
         try:
-            # Print simple transition log
-            if retry_count == 0:
-                ui.log(f"PROCESSING: {filename}", "cyan")
-            
-            # Navigate to the target page
-            await page.goto(link, wait_until="commit", timeout=40000)
-            
-            # Check for Cloudflare/Server issues
-            is_error = await page.locator('text=Bad Gateway').is_visible() or \
-                       await page.locator('text=Error 502').is_visible()
-            if is_error:
-                await asyncio.sleep(2)
-                retry_count += 1
-                continue
-
-            # Wait for file verification / preparation to complete
-            await page.wait_for_selector("text=File Ready", state="visible", timeout=35000)
-
-            # Wait for 'Continue to Download' button to become visible and click it
-            continue_btn = page.locator("#method_free")
-            await continue_btn.wait_for(state="visible", timeout=5000)
-            await continue_btn.click()
-
-            # Wait for the transitional 'Free Download' button on the next page state
-            free_download_btn = page.locator("button:has-text('Free Download')")
-            await free_download_btn.wait_for(state="visible", timeout=10000)
-            await free_download_btn.click()
-
-            # Wait for the 'Start Download' button (countdown timer 5 seconds)
-            start_download_btn = page.locator("button:has-text('Start Download')")
-            
-            # Check for immediate visibility, or wait up to 6 seconds
-            for _ in range(6):
-                if await start_download_btn.is_visible():
-                    break
-                await asyncio.sleep(1)
-
-            # Set up download interception and click 'Start Download'
-            await asyncio.sleep(1)  # wait briefly to ensure JS bindings are active
-            try:
-                async with page.expect_download(timeout=25000) as download_info:
-                    await start_download_btn.click()
-                    download = await download_info.value
-                    download_url = download.url
-                    await download.cancel()  # Cancel download to avoid saving it
-                    
-                    if download_url:
-                        parsed = urlparse(download_url)
-                        if parsed.scheme in ["http", "https"] and parsed.netloc:
-                            ui.complete_link(link, success=True, is_retry=is_retry)
-                            return download_url
-            except Exception as e:
-                # If download failed, check if it's because the file is deleted on server
-                is_file_not_found = await page.locator("text=File not found").is_visible() or \
-                                    await page.locator("text=File Not Found").is_visible()
-                if is_file_not_found:
-                    raise Exception("File not found on server")
-                raise e
-            
-            # If we reach here, extraction failed on this try
-            retry_count += 1
-            if retry_count < max_retries:
-                await asyncio.sleep(2)
-                
-        except Exception as e:
-            error_msg = str(e)
-            retry_count += 1
-            if retry_count < max_retries:
-                ui.log(f"RETRYING: {filename} (Attempt {retry_count}/{max_retries - 1}) - Reason: {error_msg[:30]}", "yellow")
-                await asyncio.sleep(2)
-            else:
-                ui.complete_link(link, success=False, error_msg=error_msg, is_retry=is_retry)
-                return f"# Failed to extract from {link}: {error_msg}"
-                
-    ui.complete_link(link, success=False, error_msg="Max retries reached", is_retry=is_retry)
-    return f"# Failed to extract from {link}: Max retries reached"
+            await page.close()
+        except Exception:
+            pass
+        try:
+            await context.unroute("**/*")
+        except Exception:
+            pass
 
 #--------------[Worker Function]--------------
-async def worker(browser, queue, extracted, ui: ScraperUI, worker_id):
-    # Separate browser context for cookies/sessions isolation
-    context = await browser.new_context(accept_downloads=True)
-    context.set_default_timeout(45000)
-    page = await context.new_page()
-    
-    while True:
-        try:
-            idx, link = await queue.get()
+async def worker(playwright, queue, extracted, ui, worker_id):
+    profile = tempfile.mkdtemp(prefix=f"dn-worker{worker_id}-")
+    context = await playwright.chromium.launch_persistent_context(
+        user_data_dir=profile, channel="chrome", headless=HEADLESS, accept_downloads=True)
+    await context.add_init_script(INIT_SCRIPT)
+    try:
+        await context.expose_binding("dnOpen", lambda src, url: None)
+        while True:
             try:
-                is_retry = extracted[idx] is not None
-                result = await process_link(context, link, page, worker_id, ui, is_retry=is_retry)
-                extracted[idx] = result
-            except Exception as e:
-                extracted[idx] = f"# Error in worker {worker_id} for {link}: {e}"
-                ui.complete_link(link, success=False, error_msg=str(e), is_retry=False)
-            finally:
-                queue.task_done()
-        except asyncio.CancelledError:
+                idx, link = await queue.get()
+                try:
+                    is_retry = extracted[idx] is not None
+                    result = await process_link(context, link, ui, is_retry=is_retry)
+                    extracted[idx] = result
+                except Exception as e:
+                    extracted[idx] = f"# Error in worker {worker_id} for {link}: {e}"
+                    ui.complete_link(link, success=False, error_msg=str(e), is_retry=False)
+                finally:
+                    queue.task_done()
+            except asyncio.CancelledError:
+                break
+    finally:
+        try:
             await context.close()
-            break
+        except Exception:
+            pass
+        shutil.rmtree(profile, ignore_errors=True)
 
 #--------------[Main Function]--------------
 async def main():
@@ -212,66 +193,40 @@ async def main():
 
     ui = ScraperUI(len(links))
     extracted = [None] * len(links)
-    
-    # 8 workers cuts total execution time down to ~40-50 seconds safely
-    num_workers = 8
-    
+
     ui.progress.console.print("=" * 60, style="bold cyan")
     ui.progress.console.print("               DATANODES EXTRACTOR START", style="bold cyan")
     ui.progress.console.print("=" * 60, style="bold cyan")
-    ui.log(f"Found {len(links)} links. Launching {num_workers} parallel workers...")
+    ui.log(f"Found {len(links)} links. Launching {NUM_WORKERS} workers (visible Chrome windows)...")
 
-    # Start the Live display of progress bar only (simple UI)
     with ui.progress:
-        
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                executable_path=BROWSER_PATH,
-                args=[
-                    "--disable-popup-blocking",
-                    "--disable-blink-features=AutomationControlled"
-                ]
-            )
-
-            # --- PASS 1: Main Queue ---
             queue = asyncio.Queue()
             for idx, link in enumerate(links):
                 await queue.put((idx, link))
 
-            workers = [asyncio.create_task(worker(browser, queue, extracted, ui, i+1)) 
-                      for i in range(num_workers)]
-            
-            # Wait for main pass to finish
+            workers = [asyncio.create_task(worker(p, queue, extracted, ui, i + 1))
+                       for i in range(NUM_WORKERS)]
+
+            # --- PASS 1: main queue ---
             await queue.join()
-            
-            # --- PASS 2: Auto-Retry Failures ---
-            # Retry ALL failed links in a second pass (as requested by user)
-            failed_indices = [
-                i for i, res in enumerate(extracted) 
-                if res and res.startswith("#")
-            ]
-            
+
+            # --- PASS 2: retry failures ---
+            failed_indices = [i for i, res in enumerate(extracted) if res and res.startswith("#")]
             if failed_indices:
                 ui.log(f"Main queue finished with {len(failed_indices)} errors. Starting retry pass...", "bold yellow")
                 for idx in failed_indices:
                     ui.log(f"Enqueuing retry for: {os.path.basename(links[idx])}", "yellow")
                     await queue.put((idx, links[idx]))
-                
-                # Wait for retry pass to finish
                 await queue.join()
-            
-            # Cancel all active workers
+
             for worker_task in workers:
                 worker_task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
-            await browser.close()
 
-    # Write the resulting extracted links to output file
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(extracted))
-        
-    # Final Summary Screen (Printed directly, so it scrolls naturally in terminal)
+
     elapsed_total = time.time() - ui.start_time
     ui.console.print("\n" + "=" * 60, style="bold blue")
     ui.console.print("                  EXTRACTION SUMMARY", style="bold green")
@@ -279,7 +234,7 @@ async def main():
     ui.console.print(f"Total Processed  : {len(links)}", style="white")
     ui.console.print(f"Successfully Done: {ui.successful}", style="bold green")
     ui.console.print(f"Failed Count     : {ui.failed}", style="bold red")
-    ui.console.print(f"Success Rate     : {(ui.successful/len(links))*100:.1f}%", style="yellow")
+    ui.console.print(f"Success Rate     : {(ui.successful / len(links)) * 100:.1f}%", style="yellow")
     ui.console.print(f"Time Taken       : {elapsed_total:.1f} seconds", style="cyan")
     ui.console.print("=" * 60 + "\n", style="bold blue")
 
